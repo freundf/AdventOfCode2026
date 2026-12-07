@@ -89,13 +89,12 @@ class Day06(AdventSolver):
         b = (2, (29, 59))
         c = (3, (56, 35))
         points = [a, b, c]
-        for light in self.puzzle_data.lights.keys():
+        for light in list(self.puzzle_data.lights.keys()):
             pos = self.puzzle_data.trilaterate(light, a, b, c)
             if len(pos) == 1:
                 target_pos = self.puzzle_data.trilaterate(target, *points, (light, pos[0]))
                 if len(target_pos) == 1:
                     return target_pos[0]
-
 
         return -1
 
