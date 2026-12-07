@@ -1,11 +1,13 @@
 from abc import ABC, abstractmethod
-from collections import deque
+from collections import deque, defaultdict
 from dataclasses import dataclass
 from enum import Enum, auto
 from typing import NamedTuple
 
+from z3 import Solver, Int, sat, Or, unsat, Real
 
 from util.solver import AdventSolver, aoc_day
+
 
 class TokenType(Enum):
     Ident = auto()
@@ -112,7 +114,8 @@ class InstructionParser:
         if any(self.current_token.type == t for t in tkn_type):
             return self._advance()
         else:
-            raise SyntaxError(f"Expected one of {list(map(lambda x: x.name, tkn_type))}, got {self.current_token.type.name} at {self.current_token.pos}")
+            raise SyntaxError(
+                f"Expected one of {list(map(lambda x: x.name, tkn_type))}, got {self.current_token.type.name} at {self.current_token.pos}")
 
     def parse(self):
         instructions: list[Instruction] = []
@@ -160,12 +163,15 @@ class Position(NamedTuple):
     x: int
     y: int
 
+
 @dataclass(frozen=True)
 class Instruction(ABC):
     ident: str
+
     @abstractmethod
     def execute(self, *positions: Position) -> Position:
         pass
+
 
 @dataclass(frozen=True)
 class PositionInstruction(Instruction):
@@ -173,6 +179,7 @@ class PositionInstruction(Instruction):
 
     def execute(self, *positions: Position) -> Position:
         return self.pos
+
 
 @dataclass(frozen=True)
 class MoveInstruction(Instruction):
@@ -183,55 +190,104 @@ class MoveInstruction(Instruction):
     def execute(self, *positions: Position) -> Position:
         return Position(positions[0].x + self.dx, positions[0].y + self.dy)
 
+
 @dataclass(frozen=True)
 class BetweenInstruction(Instruction):
     refs: (str, str)
+
     def execute(self, *positions: Position) -> Position:
         return Position(
             (positions[0].x + positions[1].x) // 2,
             (positions[0].y + positions[1].y) // 2,
         )
 
+
 class LocationFinder:
     def __init__(self, instructions: list[Instruction]):
-        self.instructions = { i.ident: i for i in instructions }
+        self.instructions = list(instructions)
+        self.adj: dict[str, set[str]] = defaultdict(set)
 
-    def _build_instruction_chain(self, start: Instruction) -> list[str]:
-        instructions = []
-        queue = deque([start])
+        for inst in self.instructions:
+            nodes = [inst.ident]
+            if isinstance(inst, MoveInstruction):
+                nodes.append(inst.ref)
+            elif isinstance(inst, BetweenInstruction):
+                nodes.extend(inst.refs)
+
+            for u in nodes:
+                for v in nodes:
+                    if u != v:
+                        self.adj[u].add(v)
+
+    def _connected_component(self, start_name: str) -> set[str]:
+        visited = {start_name}
+        queue = deque([start_name])
         while queue:
-            current = queue.popleft()
-            instructions.append(current.ident)
-            match current:
-                case MoveInstruction(_, ref, _, _):
-                    queue.append(self.instructions.get(ref))
-                case BetweenInstruction(_, refs):
-                    queue.append(self.instructions.get(refs[0]))
-                    queue.append(self.instructions.get(refs[1]))
+            curr = queue.popleft()
+            for nxt in self.adj.get(curr, ()):
+                if nxt not in visited:
+                    visited.add(nxt)
+                    queue.append(nxt)
+        return visited
 
-
-        return instructions
+    def _relevant_instructions(self, component: set[str]) -> list[Instruction]:
+        relevant = []
+        for inst in self.instructions:
+            if inst.ident in component:
+                relevant.append(inst)
+            elif isinstance(inst, MoveInstruction) and inst.ref in component:
+                relevant.append(inst)
+            elif isinstance(inst, BetweenInstruction) and (
+                    inst.refs[0] in component or inst.refs[1] in component
+            ):
+                relevant.append(inst)
+        return relevant
 
     def find(self, name: str) -> Position | None:
-        start = self.instructions[name]
-        if not start:
-            return None
-        instruction_chain = self._build_instruction_chain(start)
-        points = {}
-        for instr in instruction_chain[::-1]:
-            i = self.instructions[instr]
-            match i:
-                case PositionInstruction():
-                    points[i.ident] = i.execute()
-                case MoveInstruction(_, ref):
-                    points[i.ident] = i.execute(points[ref])
-                case BetweenInstruction(_, refs):
-                    points[i.ident] = i.execute(points[refs[0]], points[refs[1]])
-        return points[name]
+        component = self._connected_component(name)
+        relevant = self._relevant_instructions(component)
 
+        solver = Solver()
+        vars_x: dict[str, Real] = {}
+        vars_y: dict[str, Real] = {}
+
+        def coord_vars(ident: str) -> tuple[Int, Int]:
+            if ident not in vars_x:
+                vars_x[ident] = Real(f"{ident}_x")
+                vars_y[ident] = Real(f"{ident}_y")
+            return vars_x[ident], vars_y[ident]
+
+        for inst in relevant:
+            ix, iy = coord_vars(inst.ident)
+            if isinstance(inst, PositionInstruction):
+                solver.add(ix == inst.pos.x, iy == inst.pos.y)
+            elif isinstance(inst, MoveInstruction):
+                rx, ry = coord_vars(inst.ref)
+                solver.add(ix == rx + inst.dx, iy == ry + inst.dy)
+            elif isinstance(inst, BetweenInstruction):
+                a, b = inst.refs
+                ax, ay = coord_vars(a)
+                bx, by = coord_vars(b)
+                solver.add(
+                    ix == (ax + bx) / 2,
+                    iy == (ay + by) / 2
+                )
+            else:
+                raise TypeError(f"Unsupported instruction: {type(inst).__name__}")
+
+        if name not in vars_x or solver.check() != sat:
+            return None
+
+        model = solver.model()
+        x, y = model.eval(vars_x[name]), model.eval(vars_y[name])
+        if hasattr(x, "as_long") and hasattr(y, "as_long"):
+            return Position(x.as_long(), y.as_long())
+        return None
 
 
 PuzzleData = list[Instruction]
+
+
 @aoc_day(2026, 7)
 class Day07(AdventSolver):
     def preprocess(self, puzzle_input: str) -> PuzzleData:
@@ -240,10 +296,16 @@ class Day07(AdventSolver):
     def part1(self):
         shovel = "SHOVEL"
         pos = LocationFinder(self.puzzle_data).find(shovel)
+        if not pos:
+            return -1, -1
         return pos.x, pos.y
 
     def part2(self):
-        return -1
+        barrel_of_quantum_uncertainty = "X"
+        pos = LocationFinder(self.puzzle_data).find(barrel_of_quantum_uncertainty)
+        if not pos:
+            return -1, -1
+        return pos.x, pos.y
 
 
 if __name__ == '__main__':
