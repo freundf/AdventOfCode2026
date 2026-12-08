@@ -34,18 +34,26 @@ class Token:
 
 
 class InstructionLexer:
+    KEYWORDS = {
+        "is": TokenType.Is,
+        "and": TokenType.And,
+        "at": TokenType.At,
+        "between": TokenType.Between,
+        "from": TokenType.From,
+    }
+    
     def __init__(self, text: str):
         self.text = text
         self.pos = 0
         self.n = len(text)
-        self._done = False
-
+        
     def next_token(self) -> Token:
         self._skip_whitespace()
 
-        if self._done:
+        if self._done():
             return TokenType.EOF.token()
 
+        start = self.pos
         ch = self.text[self.pos]
         match ch:
             case ",":
@@ -63,27 +71,12 @@ class InstructionLexer:
                     ch += self.text[self.pos]
                 self.pos += 1
                 return TokenType.Number.token(ch, self.pos)
-            case ch if self._matches(ch, "is"):
-                self.pos += 2
-                return TokenType.Is.token("is", self.pos)
-            case ch if self._matches(ch, "at"):
-                self.pos += 2
-                return TokenType.At.token("at", self.pos)
-            case ch if self._matches(ch, "between"):
-                self.pos += 7
-                return TokenType.Between.token("between", self.pos)
-            case ch if self._matches(ch, "from"):
-                self.pos += 4
-                return TokenType.From.token("from", self.pos)
-            case ch if self._matches(ch, "and"):
-                self.pos += 3
-                return TokenType.And.token("and", self.pos)
             case ch if ch.isalpha():
-                while self._peek().isalpha():
+                while not self._done() and self.text[self.pos].isalpha():
                     self.pos += 1
-                    ch += self.text[self.pos]
-                self.pos += 1
-                return TokenType.Ident.token(ch, self.pos)
+                word = self.text[start:self.pos]
+                token_type = self.KEYWORDS.get(word, TokenType.Ident)
+                return token_type.token(word, start)
             case _:
                 raise SyntaxError(f"Unexpected character {ch!r} at position {self.pos}")
 
@@ -96,8 +89,10 @@ class InstructionLexer:
     def _skip_whitespace(self):
         while self.pos < self.n and self.text[self.pos].isspace():
             self.pos += 1
+    
+    def _done(self):
+        return self.pos >= self.n
 
-        self._done = self.pos >= self.n
 
 
 class InstructionParser:
@@ -251,7 +246,7 @@ class LocationFinder:
         vars_x: dict[str, Real] = {}
         vars_y: dict[str, Real] = {}
 
-        def coord_vars(ident: str) -> tuple[Int, Int]:
+        def coord_vars(ident: str) -> tuple[Real, Real]:
             if ident not in vars_x:
                 vars_x[ident] = Real(f"{ident}_x")
                 vars_y[ident] = Real(f"{ident}_y")

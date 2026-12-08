@@ -1,0 +1,3 @@
+Seed: fbgqtsvj
+Password start: 1387
+Password length: 16
