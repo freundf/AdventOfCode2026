@@ -2,8 +2,6 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from enum import Enum, auto
-from typing import Callable
-from unittest import case
 
 from util.solver import aoc_day, AdventSolver
 
