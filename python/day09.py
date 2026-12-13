@@ -1,4 +1,5 @@
 import sys
+from collections import deque
 from enum import Enum
 from typing import NamedTuple, Callable
 
@@ -60,6 +61,50 @@ class Trace(Enum):
     CornerUpLeft = ('J', Neighbors(True, False, True, False), 13, [transition_func(-1, 0), transition_func(0, -1)])
 
 
+OFFSET_TO_TRACE = {
+        frozenset(((0, -1), (0, 1))): Trace.Vertical,
+        frozenset(((-1, 0), (1, 0))): Trace.Horizontal,
+        frozenset(((1, 0), (0, 1))): Trace.CornerDownRight,
+        frozenset(((-1, 0), (0, 1))): Trace.CornerDownLeft,
+        frozenset(((1, 0), (0, -1))): Trace.CornerUpRight,
+        frozenset(((-1, 0), (0, -1))): Trace.CornerUpLeft,
+    }
+
+
+class UnionFind:
+    def __init__(self, items: list[tuple[int, int]]):
+        self.parent: dict[tuple[int, int], tuple[int, int]] = {
+            item: item for item in items
+        }
+        self.num_components: int = len(items)
+
+    def find(self, item: tuple[int, int]) -> tuple[int, int]:
+        root = item
+        while self.parent[root] != root:
+            root = self.parent[root]
+
+        curr = item
+        while self.parent[curr] != root:
+            nxt = self.parent[curr]
+            self.parent[curr] = root
+            curr = nxt
+
+        return root
+
+    def union(self, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        root_a = self.find(a)
+        root_b = self.find(b)
+        if root_a == root_b:
+            return False
+
+        self.parent[root_b] = root_a
+        self.num_components -= 1
+        return True
+
+    def connected(self, a: tuple[int, int], b: tuple[int, int]) -> bool:
+        return self.find(a) == self.find(b)
+    
+
 class Mainboard:
     def __init__(self, traces: list[list[Trace]]):
         self.traces = {
@@ -70,74 +115,122 @@ class Mainboard:
         self.width = len(traces[0])
         self.height = len(traces)
 
-    def _neighbors(self, x: int, y: int) -> Neighbors:
-        up_tile = self.traces.get((x, y - 1), Trace.Obstruction)
-        down_tile = self.traces.get((x, y + 1), Trace.Obstruction)
-        left_tile = self.traces.get((x - 1, y), Trace.Obstruction)
-        right_tile = self.traces.get((x + 1, y), Trace.Obstruction)
+    def _decide_edge(
+            self,
+            a: tuple[int, int],
+            b: tuple[int, int],
+            connect: bool,
+            connected: dict[tuple[int, int], set[tuple[int, int]]],
+            undecided: dict[tuple[int, int], set[tuple[int, int]]],
+            segments: UnionFind,
+            pending: deque[tuple[int, int]],
+    ) -> None:
+        if b not in undecided[a]:
+            return
 
-        return Neighbors(
-            up=up_tile.allowed_neighbors.down,
-            down=down_tile.allowed_neighbors.up,
-            left=left_tile.allowed_neighbors.right,
-            right=right_tile.allowed_neighbors.left,
-        )
+        undecided[a].remove(b)
+        undecided[b].remove(a)
 
-    def _possible_repairs(
-            self, pos, must_connect_to, must_not_connect_to = None
-    ) -> list[Trace]:
-        """Return candidate traces at `pos` that link back to `must_connect_to`."""
-        valid: list[Trace] = []
-        for candidate in Trace:
-            if candidate in (Trace.Obstruction, Trace.Damaged):
-                continue
-            targets = [fn(pos) for fn in candidate.transitions]
-            if must_connect_to not in targets:
-                continue
-            if must_not_connect_to is not None and must_not_connect_to in targets:
-                continue
-            # Ensure every outgoing connection leads to an in-bounds non-obstruction tile
-            if any(
-                    self.traces.get(t) in (None, Trace.Obstruction)
-                    for t in targets
+        if connect:
+            connected[a].add(b)
+            connected[b].add(a)
+            segments.union(a, b)
+
+        pending.extend((a, b))
+
+        for pos in (a, b):
+            if len(connected[pos]) == 2:
+                offsets = frozenset(
+                    (nb[0] - pos[0], nb[1] - pos[1]) for nb in connected[pos]
+                )
+                self.traces[pos] = OFFSET_TO_TRACE[offsets]
+
+    def _propagate_local_rules(
+            self,
+            connected: dict[tuple[int, int], set[tuple[int, int]]],
+            undecided: dict[tuple[int, int], set[tuple[int, int]]],
+            segments: UnionFind,
+            pending: deque[tuple[int, int]],
+    ) -> None:
+        while pending:
+            pos = pending.popleft()
+            c_len = len(connected[pos])
+            u_len = len(undecided[pos])
+
+            if c_len == 2:
+                for other in list(undecided[pos]):
+                    self._decide_edge(
+                        pos, other, False, connected, undecided, segments, pending
+                    )
+            elif c_len + u_len == 2:
+                for other in list(undecided[pos]):
+                    self._decide_edge(
+                        pos, other, True, connected, undecided, segments, pending
+                    )
+
+    def _block_premature_loops(
+            self,
+            non_obs: list[tuple[int, int]],
+            connected: dict[tuple[int, int], set[tuple[int, int]]],
+            undecided: dict[tuple[int, int], set[tuple[int, int]]],
+            segments: UnionFind,
+            pending: deque[tuple[int, int]],
+    ) -> bool:
+        if segments.num_components <= 1:
+            return False
+
+        changed = False
+        for pos in non_obs:
+            for other in list(undecided[pos]):
+                if segments.connected(pos, other):
+                    self._decide_edge(
+                        pos, other, False, connected, undecided, segments, pending
+                    )
+                    changed = True
+        return changed
+
+    def _solve_board(self, single_loop: bool) -> None:
+        non_obs = [
+            pos for pos, trace in self.traces.items() if trace != Trace.Obstruction
+        ]
+        connected: dict[tuple[int, int], set[tuple[int, int]]] = {
+            pos: set() for pos in non_obs
+        }
+        undecided: dict[tuple[int, int], set[tuple[int, int]]] = {
+            (x, y): {
+                (x + dx, y + dy)
+                for dx, dy in ((0, -1), (0, 1), (-1, 0), (1, 0))
+                if (x + dx, y + dy) in connected
+            }
+            for x, y in non_obs
+        }
+        segments = UnionFind(non_obs)
+        pending: deque[tuple[int, int]] = deque(non_obs)
+
+        for pos in non_obs:
+            trace = self.traces[pos]
+            if trace != Trace.Damaged:
+                targets = {fn(pos) for fn in trace.transitions}
+                for other in list(undecided[pos]):
+                    self._decide_edge(
+                        pos, other, other in targets,
+                        connected, undecided, segments, pending,
+                    )
+
+        self._propagate_local_rules(connected, undecided, segments, pending)
+
+        if single_loop:
+            while self._block_premature_loops(
+                    non_obs, connected, undecided, segments, pending
             ):
-                continue
-            valid.append(candidate)
-        return valid
-
-
-    """
-    def _possible_repairs(self, pos: tuple[int, int]) -> list[Trace]:
-        current_trace = self.traces.get(pos)
-        if current_trace is None:
-            return []
-        if current_trace != Trace.Damaged:
-            return [current_trace]
-
-        return Trace.candidates_from_neighbors(self._neighbors(pos[0], pos[1]))
-    """
-    
-    def _oob(self, pos: tuple[int, int]) -> bool:
-        return self.width <= pos[0] < 0 or self.height <= pos[1] < 0
-
-    def fill_traces(self) -> bool:
-        self.fill_unambiguous_traces()
+                self._propagate_local_rules(connected, undecided, segments, pending)
 
     def fill_unambiguous_traces(self):
-        damaged = {
-            pos for pos, trace in self.traces.items() if trace == Trace.Damaged
-        }
-        while damaged:
-            x, y = damaged.pop()
-            if self.traces[(x, y)] != Trace.Damaged:
-                continue
+        self._solve_board(single_loop=False)
 
-            trace = Trace.from_neighbors(self._neighbors(x, y))
-            if trace is not None:
-                self.traces[(x, y)] = trace
-                for nx, ny in ((x, y + 1), (x, y - 1), (x - 1, y), (x + 1, y)):
-                    if self.traces.get((nx, ny)) == Trace.Damaged:
-                        damaged.add((nx, ny))
+    def fill_traces(self) -> bool:
+        self._solve_board(single_loop=True)
+        return all(t != Trace.Damaged for t in self.traces.values())
 
     def get_print_time(self):
         time = 0
@@ -164,11 +257,11 @@ class Day09(AdventSolver):
 
     def part1(self):
         self.puzzle_data.fill_unambiguous_traces()
-        self.puzzle_data.write_board('9_out.txt')
         return self.puzzle_data.get_print_time()
 
     def part2(self):
         self.puzzle_data.fill_traces()
+        self.puzzle_data.write_board('9_out.txt')
         return self.puzzle_data.get_print_time()
 
 
